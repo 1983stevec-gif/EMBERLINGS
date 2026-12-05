@@ -17,12 +17,57 @@ const motionQuery = typeof matchMedia === 'function' ? matchMedia('(prefers-redu
 const calm = fxCalm, noTilt = () => fxCalm() || fxLight();
 
 /* ---------------------------------------------------------------- Decorating printed cards */
-let mutationNames = null;
-const isMutated = card => {
-  mutationNames ||= (B.MUTATIONS || []).map(m => m.name).filter(Boolean);
+const mutationOf = card => {
   const text = card.querySelector('.cardMeta > span')?.textContent || '';
-  return mutationNames.some(n => text.includes(n));
+  return (B.MUTATIONS || []).find(m => m.name && text.includes(m.name)) || null;
 };
+// Foil pattern per rarity rank (EMBERLINGS' own designs): Rare = rainbow sheen, Mythic = prism lattice,
+// Legendary = sunburst, Celestial = galaxy, Secret = aurora with sparkles. Mutated cards get a ripple foil
+// in their mutation's colour; shiny cards add twinkling glitter on top.
+const FOIL_STYLE = ['', '', 'sheen', 'prism', 'sun', 'galaxy', 'aurora'];
+
+/* Cosmos foil (Celestial): small shapes scattered from a seed taken from the card, so no two cards match,
+   in three layers at different depths. Each layer slides and shifts colour as one piece as the card leans,
+   so every shape stays whole and the layers read as depth. */
+const COSMOS_HUES = [0, 30, 55, 90, 140, 175, 195, 215, 240, 270, 300, 330];
+const cosmosCache = new Map();
+function seedOf(card) {
+  const text = (card.dataset.id || '') + (card.textContent || '');
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+function rng(seed) { return () => ((seed = Math.imul(seed ^ (seed >>> 15), 2246822507) + 0x9e3779b9 >>> 0) / 4294967296); }
+function star(x, y, r, points) {
+  let d = '';
+  for (let i = 0; i < points * 2; i++) {
+    const a = Math.PI * i / points, rr = i % 2 ? r * .28 : r;
+    d += (i ? 'L' : 'M') + (x + Math.cos(a) * rr).toFixed(1) + ' ' + (y + Math.sin(a) * rr).toFixed(1);
+  }
+  return d + 'Z';
+}
+function cosmosLayer(seed, layer) {
+  const key = seed + ':' + layer;
+  if (cosmosCache.has(key)) return cosmosCache.get(key);
+  const r = rng(seed + layer * 7919), W = 200, H = 280, n = [34, 22, 12][layer];
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    const x = (r() * W).toFixed(1), y = (r() * H).toFixed(1), hue = COSMOS_HUES[(r() * 12) | 0];
+    const c = `hsl(${hue} 95% ${70 + layer * 6}%)`, kind = r(), size = (1 + layer * .9) * (.8 + r() * 1.4);
+    if (kind < .34) out += `<circle cx="${x}" cy="${y}" r="${(size * .6).toFixed(1)}" fill="${c}"/>`;
+    else if (kind < .55) out += `<circle cx="${x}" cy="${y}" r="${(size * 1.6).toFixed(1)}" fill="${c}" fill-opacity=".55"/>`;
+    else if (kind < .7) out += `<circle cx="${x}" cy="${y}" r="${(size * 1.8).toFixed(1)}" fill="none" stroke="${c}" stroke-width="${(size * .45).toFixed(1)}"/>`;
+    else if (kind < .8) out += `<path d="${star(+x, +y, size * 1.7, 2)}" fill="${c}"/>`;
+    else if (kind < .93) out += `<path d="${star(+x, +y, size * 2.2, 4)}" fill="${c}"/>`;
+    else { // a little swirl of specks
+      for (let k = 0; k < 7; k++) { const a = k * .9, rr = 2 + k * 1.3; out += `<circle cx="${(+x + Math.cos(a) * rr).toFixed(1)}" cy="${(+y + Math.sin(a) * rr).toFixed(1)}" r=".7" fill="${c}"/>`; }
+    }
+  }
+  const url = `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid slice">${out}</svg>`)}")`;
+  if (cosmosCache.size > 300) cosmosCache.clear();
+  cosmosCache.set(key, url);
+  return url;
+}
 const seen = new IntersectionObserver(entries => {
   for (const e of entries) e.target.classList.toggle('fcVis', e.isIntersecting);
 }, { rootMargin: '80px' });
@@ -39,7 +84,7 @@ function decorate() {
     const rank = +(card.className.match(/rarity-(\d)/)?.[1] || 0);
     const hidden = card.classList.contains('silhouetteCard') || card.classList.contains('discardedCard');
     const boss = card.classList.contains('bossPrintCard');
-    const shiny = card.classList.contains('shinyCard'), mutated = !hidden && isMutated(card);
+    const shiny = card.classList.contains('shinyCard'), mut = hidden ? null : mutationOf(card), mutated = !!mut;
     // Boss cards keep their own gold art foil; hidden cards stay plain.
     const foil = hidden || boss ? 0 : Math.max(FOIL[rank], mutated ? .16 : 0, shiny ? .2 : 0) + (shiny && rank >= 2 ? .06 : 0);
     const shine = hidden || boss ? 0 : Math.max(SHINE[rank], mutated ? .4 : 0, shiny ? .45 : 0);
@@ -48,7 +93,14 @@ function decorate() {
     s.setProperty('--fc-foil', foil.toFixed(2));
     s.setProperty('--fc-rc', RARITY_COLORS[Math.min(rank, 6)]);
     card.dataset.fcFoil = foil ? '1' : '0';
+    card.dataset.fcStyle = !foil ? '' : mutated && rank < 5 ? 'ripple' : (FOIL_STYLE[rank] || 'sheen');
+    if (mutated) s.setProperty('--fc-mc', mut.color || '#fff');
     let html = '<span class="fcFoil" aria-hidden="true"><i></i></span><span class="fcGlare" aria-hidden="true"></span>';
+    if (shiny && foil) html += '<span class="fcGlitter" aria-hidden="true"></span>';
+    if (card.dataset.fcStyle === 'galaxy') {
+      const seed = seedOf(card);
+      html += '<span class="fcCosmos" aria-hidden="true">' + [0, 1, 2].map(l => `<i class="fcL${l}" style='background-image:${cosmosLayer(seed, l)}'></i>`).join('') + '</span>';
+    }
     if (shine) {
       s.setProperty('--fc-shine', shine.toFixed(2));
       s.setProperty('--fc-period', period + 's');
@@ -171,6 +223,48 @@ html.fcOn .printCard.fcRelease[data-fc="1"]{transition:transform .5s cubic-bezie
  radial-gradient(circle at 20% 30%,#fff8 0 1px,transparent 2px) 0 0/23px 19px,
  radial-gradient(circle at 70% 60%,#fff6 0 1px,transparent 2px) 0 0/31px 27px,
  linear-gradient(115deg,transparent 18%,#ff88d4 27%,#ffd568 34%,#7be7b3 41%,#76e8ff 48%,#bd87ff 55%,#ff88d4 62%,transparent 72%)}
+/* Foil patterns per style. --fc-fx/--fc-fy run from -.5 to .5 as the pointer (or phone) moves. */
+.fcFoil{--fc-fx:calc(var(--fc-px,.5) - .5 + var(--fc-gx,0));--fc-fy:calc(var(--fc-py,.5) - .5 + var(--fc-gy,0))}
+[data-fc-style=prism] .fcFoil{mix-blend-mode:color-dodge}
+[data-fc-style=prism] .fcFoil>i{background:
+ repeating-linear-gradient(45deg,#fff3 0 1px,transparent 1px 11px),
+ repeating-linear-gradient(-45deg,#fff3 0 1px,transparent 1px 11px),
+ linear-gradient(135deg,#ff6fae55 10%,#ffe17055 25%,#6ff0b855 40%,#64c8ff55 55%,#b47cff55 70%,#ff6fae55 85%) 0 0/200% 200%;
+ transform:translate3d(calc(var(--fc-fx) * -40%),calc(var(--fc-fy) * -40%),0)}
+[data-fc-style=sun] .fcFoil{mix-blend-mode:overlay}
+[data-fc-style=sun] .fcFoil>i{inset:0;background:
+ repeating-conic-gradient(from calc(var(--fc-fx) * 60deg) at calc(50% + var(--fc-fx) * 60%) calc(50% + var(--fc-fy) * 60%),#fff6 0 2deg,transparent 2deg 9deg),
+ radial-gradient(circle at calc(50% + var(--fc-fx) * 60%) calc(50% + var(--fc-fy) * 60%),#ffe58a 0,#ffb84d66 35%,transparent 70%);transform:none}
+[data-fc-style=galaxy] .fcFoil{mix-blend-mode:screen}
+[data-fc-style=galaxy] .fcFoil>i{background:
+ radial-gradient(ellipse at 30% 40%,#7a5cffdd,transparent 50%),
+ radial-gradient(ellipse at 70% 65%,#2fd4ffcc,transparent 50%),
+ radial-gradient(ellipse at 55% 25%,#ff6fcfbb,transparent 45%);
+ transform:translate3d(calc(var(--fc-fx) * -24%),calc(var(--fc-fy) * -24%),0)}
+[data-fc-style=aurora] .fcFoil>i{background:
+ radial-gradient(circle at 20% 30%,#fff8 0 1px,transparent 2px) 0 0/23px 19px,
+ radial-gradient(circle at 70% 60%,#fff6 0 1px,transparent 2px) 0 0/31px 27px,
+ repeating-linear-gradient(170deg,transparent 0 14px,#ffffff14 14px 16px),
+ linear-gradient(115deg,transparent 18%,#ff88d4 27%,#ffd568 34%,#7be7b3 41%,#76e8ff 48%,#bd87ff 55%,#ff88d4 62%,transparent 72%)}
+[data-fc-style=ripple] .fcFoil{mix-blend-mode:overlay}
+[data-fc-style=ripple] .fcFoil>i{inset:0;transform:none;background:
+ repeating-radial-gradient(circle at calc(50% + var(--fc-fx) * 80%) calc(50% + var(--fc-fy) * 80%),color-mix(in srgb,var(--fc-mc,#fff) 85%,#fff) 0 2px,transparent 2px 9px),
+ radial-gradient(circle at calc(50% + var(--fc-fx) * 80%) calc(50% + var(--fc-fy) * 80%),var(--fc-mc,#fff),transparent 75%)}
+.fcCosmos{position:absolute;inset:0;border-radius:inherit;pointer-events:none;overflow:hidden;z-index:5;mix-blend-mode:color-dodge;opacity:calc(var(--fc-foil,0) * 1.4)}
+.fcTilt .fcCosmos{opacity:calc(var(--fc-foil,0) * 2.6 + .1)}
+.fcCosmos>i{position:absolute;inset:-8%;background-size:cover;
+ transform:translate3d(calc(var(--fc-fx,0) * var(--fc-d) * -1%),calc(var(--fc-fy,0) * var(--fc-d) * -1%),0);
+ filter:hue-rotate(calc((var(--fc-fx,0) * 1.3 + var(--fc-fy,0)) * var(--fc-h)))}
+.fcCosmos>.fcL0{--fc-d:4;--fc-h:120deg}.fcCosmos>.fcL1{--fc-d:9;--fc-h:200deg}.fcCosmos>.fcL2{--fc-d:15;--fc-h:300deg}
+.fcCosmos{--fc-fx:calc(var(--fc-px,.5) - .5 + var(--fc-gx,0));--fc-fy:calc(var(--fc-py,.5) - .5 + var(--fc-gy,0))}
+.fcGlitter{position:absolute;inset:0;border-radius:inherit;pointer-events:none;overflow:hidden;z-index:6;mix-blend-mode:color-dodge;opacity:.55;
+ background:
+ radial-gradient(circle,#fff 0 .8px,transparent 1.4px) calc(var(--fc-px,.5) * 40px) calc(var(--fc-py,.5) * 30px)/19px 21px,
+ radial-gradient(circle,#ffe7a8 0 .7px,transparent 1.3px) calc(var(--fc-px,.5) * -55px) calc(var(--fc-py,.5) * -45px)/29px 25px;
+ -webkit-mask:radial-gradient(circle at calc(var(--fc-px,.5) * 100%) calc(var(--fc-py,.5) * 100%),#000,transparent 65%);
+ mask:radial-gradient(circle at calc(var(--fc-px,.5) * 100%) calc(var(--fc-py,.5) * 100%),#000,transparent 65%)}
+.printCard:not(.fcTilt) .fcGlitter{opacity:.25}
+html.fcCalm .fcGlitter{opacity:.25}
 .fcGlare{opacity:0;background:radial-gradient(circle at calc(var(--fc-px,.5) * 100%) calc(var(--fc-py,.5) * 100%),#ffffff73,#ffffff1a 30%,transparent 58%);mix-blend-mode:overlay;transition:opacity .25s ease}
 .fcTilt .fcGlare{opacity:1}
 .fcShine{display:none}
